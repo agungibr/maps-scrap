@@ -50,20 +50,20 @@ function toCSV(rows) {
 }
 
 /**
- * Save scraped results to both JSON and CSV inside the `output/` directory.
+ * Save scraped place results to both JSON and CSV inside the `output/` directory.
  *
- * @param {Array<Object>} data    - Scraped place objects
- * @param {string}        keyword - Search keyword (used in filenames)
- * @param {string}        location- Search location (used in filenames)
+ * @param {Array<Object>} data     - Scraped place objects
+ * @param {string}        keyword  - Search keyword (used in filenames)
+ * @param {string}        location - Search location (used in filenames)
  * @returns {{ jsonPath: string, csvPath: string }} - Saved file paths
  */
 function exportResults(data, keyword, location) {
   const outDir = path.resolve(__dirname, "..", "output");
   ensureDir(outDir);
 
-  const ts      = timestamp();
-  const slug    = sanitiseFilename(`${keyword}_${location}`);
-  const base    = `${slug}_${ts}`;
+  const ts   = timestamp();
+  const slug = sanitiseFilename(`${keyword}_${location}`);
+  const base = `${slug}_${ts}`;
 
   const jsonPath = path.join(outDir, `${base}.json`);
   const csvPath  = path.join(outDir, `${base}.csv`);
@@ -74,4 +74,31 @@ function exportResults(data, keyword, location) {
   return { jsonPath, csvPath };
 }
 
-module.exports = { exportResults };
+/**
+ * Save scraped reviews to both JSON and CSV inside the `output/reviews/` sub-directory.
+ *
+ * File naming: `reviews_<slug>_<timestamp>.json / .csv`
+ *
+ * @param {Array<Object>} reviews  - Flat array of review objects
+ * @param {string}        keyword  - Search keyword (used in filenames)
+ * @param {string}        location - Search location (used in filenames)
+ * @returns {{ jsonPath: string, csvPath: string }} - Saved file paths
+ */
+function exportReviews(reviews, keyword, location) {
+  const outDir = path.resolve(__dirname, "..", "output", "reviews");
+  ensureDir(outDir);
+
+  const ts   = timestamp();
+  const slug = sanitiseFilename(`${keyword}_${location}`);
+  const base = `reviews_${slug}_${ts}`;
+
+  const jsonPath = path.join(outDir, `${base}.json`);
+  const csvPath  = path.join(outDir, `${base}.csv`);
+
+  fs.writeFileSync(jsonPath, JSON.stringify(reviews, null, 2), "utf8");
+  fs.writeFileSync(csvPath, toCSV(reviews), "utf8");
+
+  return { jsonPath, csvPath };
+}
+
+module.exports = { exportResults, exportReviews };
