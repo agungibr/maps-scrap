@@ -8,6 +8,7 @@
     "scrape": "node index.js \"foto studio\" \"Banyumas\"",
     "scrape:headful": "node index.js \"foto studio\" \"Banyumas\" --headful",
     "scrape:fast": "node index.js \"foto studio\" \"Banyumas\" --no-enrich",
+    "scrape:no-reviews": "node index.js \"foto studio\" \"Banyumas\" --no-reviews",
     "lint": "prettier --check ."
   },
   "keywords": [
