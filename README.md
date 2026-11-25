@@ -46,10 +46,12 @@ maps-scrap/
 ├── index.js            ← CLI entry-point (arg parsing, orchestration)
 ├── src/
 │   ├── scraper.js      ← Core Puppeteer logic (scroll, extract, enrich)
-│   ├── exporter.js     ← JSON + CSV writer
+│   ├── reviewScraper.js← Scrapes ALL reviews per place
+│   ├── exporter.js     ← JSON + CSV writer (places + reviews)
 │   ├── utils.js        ← URL builder, filename helpers, dedup
 │   └── logger.js       ← Coloured console output & summary table
 └── output/             ← Generated data files (git-ignored)
+    └── reviews/        ← Review output files
 ```
 
 ```mermaid
@@ -65,8 +67,18 @@ flowchart TD
     H --> J[Deduplicate results]
     I --> J
     J --> K[Print summary table]
-    K --> L[Export JSON]
-    K --> M[Export CSV]
+    K --> L[Export Places JSON]
+    K --> M[Export Places CSV]
+    J --> N{--no-reviews?}
+    N -- No --> O[Open each place URL]
+    O --> P[Click Reviews tab]
+    P --> Q["Sort by Newest"]
+    Q --> R[Auto-scroll reviews panel]
+    R --> S[Expand truncated texts]
+    S --> T[Extract all review cards]
+    T --> U[Export Reviews JSON]
+    T --> V[Export Reviews CSV]
+    N -- Yes --> W([Done])
 ```
 
 ---
@@ -106,9 +118,10 @@ npm run scrape
 
 | Command | Description |
 |---|---|
-| `npm run scrape` | Headless scrape with full enrichment (default) |
+| `npm run scrape` | Headless scrape with full enrichment + reviews (default) |
 | `npm run scrape:headful` | Opens a visible browser window (useful for debugging) |
 | `npm run scrape:fast` | Skips per-card detail clicks — faster but less data |
+| `npm run scrape:no-reviews` | Scrape places only, skip review collection |
 
 ### Direct node invocation
 
@@ -125,6 +138,9 @@ node index.js "foto studio" "Banyumas" --headful
 # Skip enrichment (faster, basic fields only)
 node index.js "foto studio" "Banyumas" --no-enrich
 
+# Skip review scraping (places only)
+node index.js "foto studio" "Banyumas" --no-reviews
+
 # Combine flags
 node index.js "studio foto" "Cilacap" --headful --no-enrich
 ```
@@ -137,6 +153,7 @@ node index.js "studio foto" "Cilacap" --headful --no-enrich
 | `location` (positional 2) | `Banyumas` | Location to search within |
 | `--headful` | headless | Show Chromium window |
 | `--no-enrich` | enrich=true | Skip detail-panel clicks |
+| `--no-reviews` | reviews=true | Skip review scraping |
 
 ---
 
@@ -146,8 +163,11 @@ Results are saved to the `output/` directory (auto-created):
 
 ```
 output/
-├── foto_studio_banyumas_2024-05-10T14-30-00.json
-└── foto_studio_banyumas_2024-05-10T14-30-00.csv
+├── foto_studio_banyumas_2024-05-10T14-30-00.json   ← places
+├── foto_studio_banyumas_2024-05-10T14-30-00.csv    ← places
+└── reviews/
+    ├── reviews_foto_studio_banyumas_2024-05-10T14-30-00.json  ← all reviews
+    └── reviews_foto_studio_banyumas_2024-05-10T14-30-00.csv   ← all reviews
 ```
 
 The filename encodes the **keyword**, **location**, and **timestamp** so each run is uniquely identified and old data is never overwritten.
@@ -155,6 +175,8 @@ The filename encodes the **keyword**, **location**, and **timestamp** so each ru
 ---
 
 ## 📊 Data Fields
+
+### Places (`output/*.json / *.csv`)
 
 | Field | Source | Description |
 |---|---|---|
@@ -169,6 +191,24 @@ The filename encodes the **keyword**, **location**, and **timestamp** so each ru
 | `hours` | Detail panel | Opening hours / status |
 | `placeUrl` | Detail panel | Full Google Maps place URL |
 | `href` | List card | Card hyperlink |
+
+### Reviews (`output/reviews/*.json / *.csv`)
+
+| Field | Source | Description |
+|---|---|---|
+| `placeName` | Denormalised | The place this review belongs to |
+| `placeUrl` | Denormalised | Google Maps URL of the place |
+| `reviewId` | Review card | Unique review identifier |
+| `reviewerName` | Review card | Reviewer's display name |
+| `reviewerProfileUrl` | Review card | Link to reviewer's Google profile |
+| `reviewerReviewCount` | Review card | How many reviews the reviewer has written |
+| `rating` | Review card | Star rating given (1–5) |
+| `relativeDate` | Review card | Relative date (e.g. "2 weeks ago") |
+| `reviewText` | Review card | Full review text |
+| `photoCount` | Review card | Number of photos attached to the review |
+| `visitedPeriod` | Review card | Visited period if shown |
+| `ownerReply` | Review card | Owner's reply text |
+| `ownerReplyDate` | Review card | Date of owner's reply |
 
 ---
 
@@ -204,11 +244,13 @@ maps-scrap/
 ├── index.js            ← Entry-point
 ├── package.json
 ├── src/
-│   ├── scraper.js      ← Puppeteer scroll + extract + enrich
-│   ├── exporter.js     ← JSON / CSV writer
+│   ├── scraper.js      ← Puppeteer scroll + extract + enrich (places)
+│   ├── reviewScraper.js← Puppeteer review tab scroll + extract (reviews)
+│   ├── exporter.js     ← JSON / CSV writer for places AND reviews
 │   ├── utils.js        ← URL builder, filename helpers, dedup
 │   └── logger.js       ← Coloured logger + summary table
 └── output/             ← (git-ignored) scraped data
+    └── reviews/        ← (git-ignored) scraped reviews
 ```
 
 ---
