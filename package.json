@@ -1,0 +1,32 @@
+{
+  "name": "maps-scrap",
+  "version": "1.0.0",
+  "description": "Google Maps scraper — search 'foto studio' in Banyumas using Puppeteer",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "scrape": "node index.js \"foto studio\" \"Banyumas\"",
+    "scrape:headful": "node index.js \"foto studio\" \"Banyumas\" --headful",
+    "scrape:fast": "node index.js \"foto studio\" \"Banyumas\" --no-enrich",
+    "lint": "prettier --check ."
+  },
+  "keywords": [
+    "google-maps",
+    "scraper",
+    "puppeteer",
+    "banyumas",
+    "foto-studio"
+  ],
+  "author": "agungibr",
+  "license": "MIT",
+  "devDependencies": {
+    "prettier": "^3.10.1",
+    "puppeteer": "^25.18.1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "allowScripts": {
+    "puppeteer@25.18.1": true
+  }
+}
