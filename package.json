@@ -8,7 +8,10 @@
     "scrape": "node index.js \"foto studio\" \"Banyumas\"",
     "scrape:headful": "node index.js \"foto studio\" \"Banyumas\" --headful",
     "scrape:fast": "node index.js \"foto studio\" \"Banyumas\" --no-enrich",
-    "scrape:no-reviews": "node index.js \"foto studio\" \"Banyumas\" --no-reviews",
+    "scrape:reviews-from-file": "node scrape-reviews-from-file.js",
+    "scrape:reviews": "node scrape-reviews-from-file.js",
+    "login": "node scrape-reviews-from-file.js --login",
+    "check:cookie": "node scrape-reviews-from-file.js --check-cookie",
     "lint": "prettier --check ."
   },
   "keywords": [
