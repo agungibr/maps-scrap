@@ -21,3 +21,11 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+
+# Cookies / Auth
+.cookie.txt
+.cookie*
+*.cookie.txt
+cookies.txt
+cookies.json
+.auth-profile/
