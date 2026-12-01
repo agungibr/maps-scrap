@@ -1,300 +1,826 @@
 /**
  * @file reviewScraper.js
- * @description Scrapes ALL reviews for each place found on Google Maps.
- *
- * Strategy:
- *  1. Navigate to each place's URL (placeUrl from enrichment, or href).
- *  2. Click the "Reviews" tab to open the reviews panel.
- *  3. Sort by "Newest" so we don't miss paginated reviews.
- *  4. Auto-scroll the reviews panel until no new review cards appear.
- *  5. Extract every review: author, rating, date, text, owner reply.
- *  6. Return a flat array where each row is tied to its place via placeName / placeUrl.
+ * @description Ultra-lite Google Maps review scraper using system Chrome/Edge
+ *              via native Node.js CDP WebSocket (zero Puppeteer/Playwright).
+ *              Blocks heavy images/fonts and intercepts `batchexecute` (`qv9Egd`)
+ *              JSON responses directly from network traffic while scrolling.
  */
 
-const puppeteer = require("puppeteer");
+const { spawn } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+const {
+  findSystemBrowser,
+  getFreePort,
+  killProcessTree,
+  interactiveGoogleLogin,
+} = require("./browserLogin");
 
-// ── helpers ───────────────────────────────────────────────────────────────────
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+  "AppleWebKit/537.36 (KHTML, like Gecko) " +
+  "Chrome/131.0.0.0 Safari/537.36";
+
+const BATCHEXECUTE_URL =
+  "https://www.google.com/maps/_/MapsWizUi/data/batchexecute";
+
+const FEATURE_ID_RE = /(0x[0-9a-f]+:0x[0-9a-f]+)/i;
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 /**
- * Scroll a panel element until its child count stops growing.
+ * Extract the Google Maps `0x...:0x...` feature ID from a place object or URL.
  *
- * @param {import('puppeteer').Page} page
- * @param {string} panelSel   - CSS selector for the scrollable container
- * @param {string} itemSel    - CSS selector for individual items inside the panel
- * @param {number} [maxWait=60000] - Hard timeout in ms
+ * @param {Object|string} place
+ * @returns {Promise<string | null>}
  */
-async function scrollUntilDone(page, panelSel, itemSel, maxWait = 60_000) {
-  const deadline = Date.now() + maxWait;
-  let previous = 0;
+async function extractFeatureId(place) {
+  const candidates =
+    typeof place === "string"
+      ? [place]
+      : [place?.featureId, place?.href, place?.placeUrl].filter(Boolean);
 
-  while (Date.now() < deadline) {
-    await page.evaluate((sel) => {
-      const el = document.querySelector(sel);
-      if (el) el.scrollTop = el.scrollHeight;
-    }, panelSel);
+  for (const raw of candidates) {
+    const direct = String(raw).match(FEATURE_ID_RE);
+    if (direct) return direct[1];
+    try {
+      const decoded = decodeURIComponent(String(raw));
+      const decMatch = decoded.match(FEATURE_ID_RE);
+      if (decMatch) return decMatch[1];
+    } catch {
+      // Ignore malformed URI sequences
+    }
+  }
 
-    await new Promise((r) => setTimeout(r, 1800));
+  const fallbackUrl =
+    typeof place === "string" ? place : place?.href || place?.placeUrl;
+  if (fallbackUrl && /^https?:\/\//i.test(fallbackUrl)) {
+    try {
+      const res = await fetch(fallbackUrl, {
+        headers: { "User-Agent": USER_AGENT },
+        redirect: "follow",
+      });
+      if (res.ok) {
+        const html = await res.text();
+        const match = html.match(FEATURE_ID_RE);
+        if (match) return match[1];
+      }
+    } catch {
+      // Ignore network fallback failure
+    }
+  }
 
-    const count = await page.evaluate(
-      (panel, item) =>
-        document.querySelector(panel)?.querySelectorAll(item).length ?? 0,
-      panelSel,
-      itemSel
+  return null;
+}
+
+/**
+ * Best-effort fetch of WIZ_global_data session tokens (`at`, `f.sid`, `bl`).
+ */
+async function fetchSessionContext(cookieHeader, hl = "id") {
+  const ctx = { at: null, fSid: null, bl: null };
+  try {
+    const headers = {
+      "User-Agent": USER_AGENT,
+      "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+    };
+    if (cookieHeader) headers.Cookie = cookieHeader;
+
+    const res = await fetch(
+      `https://www.google.com/maps/?hl=${encodeURIComponent(hl)}`,
+      { headers }
+    );
+    if (!res.ok) return ctx;
+
+    const html = await res.text();
+    const atMatch = html.match(/"SNlM0e":"([^"]+)"/);
+    const fSidMatch = html.match(/"FdrFJe":"([^"]+)"/);
+    const blMatch = html.match(/"cfb2h":"([^"]+)"/);
+
+    if (atMatch?.[1]) ctx.at = atMatch[1];
+    if (fSidMatch?.[1]) ctx.fSid = fSidMatch[1];
+    if (blMatch?.[1]) ctx.bl = blMatch[1];
+  } catch {
+    // Best-effort only
+  }
+  return ctx;
+}
+
+/**
+ * Parse a `batchexecute` (`qv9Egd`) response body into structured reviews,
+ * pagination cursor, and limited-view status.
+ *
+ * @param {string} rawText
+ * @returns {{
+ *   nextPageToken: string | null,
+ *   isLimitedView: boolean,
+ *   rawReviews: Array<any>,
+ *   reviews: Array<Object>
+ * }}
+ */
+function parseQv9EgdResponse(rawText) {
+  const stripped = String(rawText || "").replace(/^\)\]\}'\r?\n?/, "");
+  const lines = stripped.split(/\r?\n/);
+
+  let inner = null;
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t.startsWith("[[")) continue;
+    try {
+      const outer = JSON.parse(t);
+      if (!Array.isArray(outer)) continue;
+      const entry = outer.find(
+        (item) =>
+          Array.isArray(item) &&
+          item[0] === "wrb.fr" &&
+          item[1] === "qv9Egd" &&
+          typeof item[2] === "string"
+      );
+      if (entry) {
+        inner = JSON.parse(entry[2]);
+        break;
+      }
+    } catch {
+      // Skip non-JSON or partial chunks
+    }
+  }
+
+  if (!Array.isArray(inner)) {
+    throw new Error("Could not locate qv9Egd payload in batchexecute response");
+  }
+
+  const nextPageToken =
+    typeof inner[1] === "string" && inner[1].length > 0 ? inner[1] : null;
+  const isLimitedView = Boolean(inner[5]);
+  const rawReviews = Array.isArray(inner[2]) ? inner[2] : [];
+
+  const reviews = rawReviews
+    .map((item) => {
+      const rev = item?.[0];
+      if (!rev) return null;
+      return {
+        reviewId: rev[0] ?? null,
+        reviewerName: rev[1]?.[4]?.[5]?.[0] ?? null,
+        reviewerProfileUrl: rev[1]?.[4]?.[5]?.[2]?.[0] ?? null,
+        reviewerReviewCount: rev[1]?.[4]?.[5]?.[10]?.[0] ?? null,
+        rating: rev[2]?.[0]?.[0] ?? null,
+        createdAt:
+          typeof rev[1]?.[2] === "number"
+            ? new Date(Math.floor(rev[1][2] / 1000)).toISOString()
+            : null,
+        relativeDate: rev[1]?.[6] ?? null,
+        reviewText: rev[2]?.[15]?.[0]?.[0] ?? null,
+        photoCount: Array.isArray(rev[2]?.[2]) ? rev[2][2].length : 0,
+        ownerReply: rev[3]?.[14]?.[0]?.[0] ?? null,
+        ownerReplyDate: rev[3]?.[3] ?? null,
+      };
+    })
+    .filter(Boolean);
+
+  return { nextPageToken, isLimitedView, rawReviews, reviews };
+}
+
+/**
+ * Direct HTTP `batchexecute` call (kept for backwards compatibility / unauth tests).
+ */
+async function fetchReviewPage({
+  featureId,
+  pageToken = "",
+  pageSize = 20,
+  sortBy = 1,
+  hl = "id",
+  cookieHeader = null,
+  sessionCtx = {},
+  reqId = 10000,
+}) {
+  const sortParam = sortBy && sortBy !== 1 ? [sortBy] : null;
+  const innerReq = JSON.stringify([
+    [[featureId], null, null, null, null, [null, null, null, [[1], [3]]]],
+    [pageSize, pageToken],
+    sortParam,
+    null,
+    ["", null, null, null, null, null, 81],
+    null,
+    null,
+    [null, 1, 1, null, 1, null, 1, null, null, null, null, [1, 1, null, [[1]]]],
+    null,
+    null,
+    [3, 1, null, null, null, [2]],
+    null,
+    [1],
+  ]);
+
+  const fReq = JSON.stringify([[["qv9Egd", innerReq, null, "generic"]]]);
+  const params = new URLSearchParams({
+    rpcids: "qv9Egd",
+    hl,
+    authuser: "0",
+    _reqid: String(reqId),
+    rt: "c",
+  });
+  if (sessionCtx?.fSid) params.set("f.sid", sessionCtx.fSid);
+  if (sessionCtx?.bl) params.set("bl", sessionCtx.bl);
+
+  const url = `${BATCHEXECUTE_URL}?${params.toString()}`;
+  const body =
+    `f.req=${encodeURIComponent(fReq)}` +
+    (sessionCtx?.at ? `&at=${encodeURIComponent(sessionCtx.at)}` : "&");
+
+  const headers = {
+    "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+    "User-Agent": USER_AGENT,
+    Origin: "https://www.google.com",
+    Referer: "https://www.google.com/maps/",
+    "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+    "X-Same-Domain": "1",
+  };
+  if (cookieHeader) headers.Cookie = cookieHeader;
+
+  const res = await fetch(url, { method: "POST", headers, body });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} ${res.statusText} from batchexecute`);
+  }
+  return parseQv9EgdResponse(await res.text());
+}
+
+/**
+ * Lightweight native CDP wrapper over system Chrome/Edge (no Puppeteer/Playwright).
+ */
+class CdpBrowser {
+  constructor(profileDir) {
+    this.profileDir = profileDir;
+    this.child = null;
+    this.exited = false;
+    this.ws = null;
+    this.port = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.qvReqIds = new Set();
+    this.inFlightBodies = new Set();
+    this.onQvPage = null;
+  }
+
+  async launch() {
+    const browserPath = findSystemBrowser();
+    if (!browserPath) {
+      throw new Error(
+        "Could not find Chrome, Edge, or Brave installed on this computer."
+      );
+    }
+    if (!fs.existsSync(this.profileDir)) {
+      fs.mkdirSync(this.profileDir, { recursive: true });
+    }
+
+    this.port = await getFreePort();
+    this.exited = false;
+    this.child = spawn(
+      browserPath,
+      [
+        "--headless=new",
+        `--remote-debugging-port=${this.port}`,
+        `--user-data-dir=${this.profileDir}`,
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--mute-audio",
+        "--window-size=1024,768",
+        "about:blank",
+      ],
+      { stdio: "ignore", detached: false }
     );
 
-    if (count === previous) break;
-    previous = count;
+    this.child.on("exit", () => {
+      this.exited = true;
+    });
+
+    let pageWsUrl = null;
+    for (let i = 0; i < 50 && !this.exited; i++) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${this.port}/json/list`);
+        if (res.ok) {
+          const tabs = await res.json();
+          const page = Array.isArray(tabs)
+            ? tabs.find((t) => t.type === "page" && t.webSocketDebuggerUrl)
+            : null;
+          if (page) {
+            pageWsUrl = page.webSocketDebuggerUrl;
+            break;
+          }
+        }
+      } catch {
+        // Not ready yet
+      }
+      await delay(300);
+    }
+
+    if (!pageWsUrl) {
+      await this.close();
+      throw new Error("Timed out waiting for Chrome CDP page target.");
+    }
+
+    this.ws = new WebSocket(pageWsUrl);
+    await new Promise((resolve, reject) => {
+      this.ws.onopen = resolve;
+      this.ws.onerror = () => reject(new Error("Failed to connect to CDP WebSocket"));
+    });
+
+    this.ws.addEventListener("message", (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message || "CDP error"));
+        else resolve(msg.result);
+        return;
+      }
+
+      if (msg.method === "Network.responseReceived") {
+        const url = msg.params?.response?.url || "";
+        if (url.includes("rpcids=qv9Egd")) {
+          this.qvReqIds.add(msg.params.requestId);
+        }
+      } else if (
+        msg.method === "Network.loadingFinished" &&
+        this.qvReqIds.has(msg.params?.requestId)
+      ) {
+        const requestId = msg.params.requestId;
+        this.qvReqIds.delete(requestId);
+        const task = (async () => {
+          try {
+            const res = await this.send("Network.getResponseBody", { requestId });
+            const parsed = parseQv9EgdResponse(res.body);
+            if (typeof this.onQvPage === "function") {
+              this.onQvPage(parsed);
+            }
+          } catch {
+            // Ignore body read error if page navigated away
+          }
+        })();
+        this.inFlightBodies.add(task);
+        task.finally(() => this.inFlightBodies.delete(task));
+      }
+    });
+
+    await this.send("Network.enable");
+    await this.send("Page.enable");
+    await this.send("Network.setUserAgentOverride", {
+      userAgent: USER_AGENT,
+      acceptLanguage: "id-ID,id;q=0.9,en;q=0.8",
+    });
+    await this.send("Network.setBlockedURLs", {
+      urls: [
+        "*lh3.googleusercontent.com*",
+        "*lh5.googleusercontent.com*",
+        "*streetviewpixels*",
+        "*ggpht.com*",
+        "*.woff2*",
+      ],
+    });
+  }
+
+  send(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        reject(new Error("CDP WebSocket is not open"));
+        return;
+      }
+      const id = this.nextId++;
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async evaluate(expression) {
+    const res = await this.send("Runtime.evaluate", {
+      expression,
+      returnByValue: true,
+    });
+    return res?.result?.value;
+  }
+
+  async flushInFlight() {
+    if (this.inFlightBodies.size > 0) {
+      await Promise.allSettled(Array.from(this.inFlightBodies));
+    }
+  }
+
+  async close() {
+    this.onQvPage = null;
+    for (const [, { reject }] of this.pending) {
+      reject(new Error("CDP browser closed"));
+    }
+    this.pending.clear();
+
+    try {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        await Promise.race([
+          this.send("Browser.close").catch(() => {}),
+          delay(800),
+        ]);
+      }
+    } catch {
+      // Ignore
+    }
+    try {
+      if (this.ws) this.ws.close();
+    } catch {
+      // Ignore
+    }
+    this.ws = null;
+
+    if (this.child && !this.exited) {
+      await delay(500);
+      if (!this.exited) {
+        killProcessTree(this.child);
+      }
+    }
+    this.child = null;
+  }
+}
+
+function ensureHlId(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (!u.searchParams.has("hl")) u.searchParams.set("hl", "id");
+    return u.toString();
+  } catch {
+    return rawUrl;
   }
 }
 
 /**
- * Expand all "More" / "Selengkapnya" buttons in the review panel so full
- * review text is captured.
- *
- * @param {import('puppeteer').Page} page
+ * Scrape reviews for a single place using CDP network interception.
  */
-async function expandReviewTexts(page) {
-  await page.evaluate(() => {
-    document
-      .querySelectorAll('button[aria-label="See more"], button.w8nwRe, button[jsaction*="pane.review.expandReview"]')
-      .forEach((btn) => btn.click());
-  });
-  await new Promise((r) => setTimeout(r, 600));
-}
+async function scrapePlaceReviewsCdp(cdp, place, options = {}) {
+  const {
+    maxReviews = Infinity,
+    maxPages = 500,
+    delayMs = 850,
+    onPage = null,
+  } = options;
 
-/**
- * Extract all visible review cards from the page.
- *
- * @param {import('puppeteer').Page} page
- * @param {string} placeName  - Place name (denormalised into every review row)
- * @param {string} placeUrl   - Place URL  (denormalised into every review row)
- * @returns {Promise<Array<Object>>}
- */
-async function extractReviews(page, placeName, placeUrl) {
-  return page.evaluate(
-    (pName, pUrl) => {
-      // Google Maps uses [data-review-id] or class "jftiEf" for review cards
-      const cards = Array.from(
-        document.querySelectorAll(
-          '[data-review-id], .jftiEf, [jsaction*="mouseover:pane.review"]'
-        )
-      );
+  const featureId = place.featureId || (await extractFeatureId(place));
+  const placeName = place?.name || "Unknown Place";
+  const placeUrl = place?.href || place?.placeUrl || null;
+  if (!placeUrl) {
+    return { featureId, reviews: [], isLimitedView: false, pages: 0 };
+  }
 
-      return cards.map((card) => {
-        // ── Reviewer ────────────────────────────────────────────────────────
-        const reviewerName =
-          card.querySelector(".d4r55")?.textContent?.trim() ||
-          card.querySelector(".X43Kjb")?.textContent?.trim() ||
-          card.querySelector("[class*='reviewer'] span")?.textContent?.trim() ||
-          null;
+  const collected = [];
+  const seenIds = new Set();
+  let pages = 0;
+  let isLimitedView = false;
+  let lastHasNext = null;
 
-        const reviewerProfileUrl =
-          card.querySelector("a[href*='contrib']")?.href || null;
+  cdp.qvReqIds.clear();
+  cdp.onQvPage = (parsed) => {
+    pages += 1;
+    if (parsed.isLimitedView) isLimitedView = true;
+    lastHasNext = Boolean(parsed.nextPageToken);
 
-        const reviewerReviewCount =
-          card.querySelector(".RfnDt span:last-child")?.textContent?.trim() ||
-          null;
-
-        // ── Rating ──────────────────────────────────────────────────────────
-        const ratingEl = card.querySelector("[aria-label*='star'], [aria-label*='bintang']");
-        const ratingRaw = ratingEl?.getAttribute("aria-label") || null;
-        // Extract numeric part, e.g. "4 stars" → "4"
-        const rating = ratingRaw?.match(/[\d.]+/)?.[0] ?? null;
-
-        // ── Date ────────────────────────────────────────────────────────────
-        const relativeDate =
-          card.querySelector(".rsqaWe")?.textContent?.trim() ||
-          card.querySelector(".dehysf")?.textContent?.trim() ||
-          null;
-
-        // ── Review text ──────────────────────────────────────────────────────
-        // Try span.wiI7pd (full text after "More" is clicked) first
-        const reviewText =
-          card.querySelector(".wiI7pd")?.textContent?.trim() ||
-          card.querySelector(".MyEned span")?.textContent?.trim() ||
-          card.querySelector("[jsaction*='review'] span")?.textContent?.trim() ||
-          null;
-
-        // ── Photos attached to review ────────────────────────────────────────
-        const photoCount =
-          card.querySelectorAll("button[jsaction*='photo']").length || 0;
-
-        // ── Owner reply ──────────────────────────────────────────────────────
-        const ownerReplyEl = card.querySelector(".CDe7pd");
-        const ownerReply = ownerReplyEl?.textContent?.trim() || null;
-
-        const ownerReplyDate =
-          ownerReplyEl
-            ?.closest("[data-reply-date], .GNtFK")
-            ?.querySelector(".rsqaWe, .dehysf")
-            ?.textContent?.trim() || null;
-
-        // ── Visited period (sometimes shown) ────────────────────────────────
-        const visitedPeriod =
-          card.querySelector(".DU9Pgb")?.textContent?.trim() || null;
-
-        // ── Review ID (for deduplication) ───────────────────────────────────
-        const reviewId =
-          card.getAttribute("data-review-id") ||
-          card.getAttribute("data-hveid") ||
-          null;
-
-        return {
-          placeName: pName,
-          placeUrl: pUrl,
-          reviewId,
-          reviewerName,
-          reviewerProfileUrl,
-          reviewerReviewCount,
-          rating,
-          relativeDate,
-          reviewText,
-          photoCount,
-          visitedPeriod,
-          ownerReply,
-          ownerReplyDate,
-        };
+    for (const r of parsed.reviews) {
+      const key = r.reviewId || `${r.reviewerName}|${r.createdAt}|${r.rating}`;
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      collected.push({
+        placeName,
+        placeUrl,
+        featureId,
+        ...r,
       });
-    },
-    placeName,
-    placeUrl
-  );
-}
+    }
+  };
 
-// ── main export ───────────────────────────────────────────────────────────────
+  try {
+    await cdp.send("Page.navigate", { url: ensureHlId(placeUrl) });
 
-/**
- * Scrape ALL reviews for every place in the provided list.
- *
- * Re-uses a single browser session and opens each place URL directly.
- * Sorts reviews by "Newest" to ensure full coverage.
- *
- * @param {Array<{ name: string, placeUrl?: string, href?: string }>} places
- * @param {{ headless?: boolean, logger?: object }} [opts]
- * @returns {Promise<Array<Object>>} - Flat array of review objects
- */
-async function scrapeReviews(places, { headless = true, logger = console } = {}) {
-  const allReviews = [];
-
-  const browser = await puppeteer.launch({
-    headless,
-    args: [
-      "--no-sandbox",
-      "--disable-setuid-sandbox",
-      "--disable-blink-features=AutomationControlled",
-      "--lang=id-ID",
-    ],
-    defaultViewport: { width: 1366, height: 900 },
-  });
-
-  const page = await browser.newPage();
-
-  await page.setUserAgent(
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-      "AppleWebKit/537.36 (KHTML, like Gecko) " +
-      "Chrome/124.0.0.0 Safari/537.36"
-  );
-  await page.setExtraHTTPHeaders({ "accept-language": "id-ID,id;q=0.9,en;q=0.8" });
-
-  for (let i = 0; i < places.length; i++) {
-    const place = places[i];
-    const placeUrl = place.placeUrl || place.href;
-    const placeName = place.name || `Place #${i + 1}`;
-
-    if (!placeUrl) {
-      logger.warn(`  ⚠  Skipping "${placeName}" — no URL available`);
-      continue;
+    // Wait up to 15s for place tabs to render
+    let tabsReady = false;
+    for (let w = 0; w < 30; w++) {
+      const count = await cdp
+        .evaluate(`document.querySelectorAll('[role="tab"]').length`)
+        .catch(() => 0);
+      if (count >= 2) {
+        tabsReady = true;
+        break;
+      }
+      await delay(500);
     }
 
-    logger.info(
-      `  [${i + 1}/${places.length}] Scraping reviews for: ${placeName}`
-    );
+    if (!tabsReady) {
+      await cdp.send("Page.navigate", { url: "about:blank" }).catch(() => {});
+      return { featureId, reviews: [], isLimitedView: false, pages: 0 };
+    }
 
-    try {
-      await page.goto(placeUrl, { waitUntil: "networkidle2", timeout: 60_000 });
-      await new Promise((r) => setTimeout(r, 1500));
+    // Allow Maps JS to hydrate before clicking Ulasan tab
+    await delay(1500);
 
-      // ── Open the Reviews tab ─────────────────────────────────────────────
-      const reviewTabClicked = await page.evaluate(() => {
-        // Try buttons with aria-label containing "review" or tab index
-        const tabs = [...document.querySelectorAll("button[aria-label], [role='tab']")];
-        const reviewTab = tabs.find(
-          (t) =>
-            t.getAttribute("aria-label")?.toLowerCase().includes("review") ||
-            t.textContent?.toLowerCase().includes("review") ||
-            t.textContent?.toLowerCase().includes("ulasan")
-        );
-        if (reviewTab) { reviewTab.click(); return true; }
-        return false;
+    const clickUlasanScript = `(() => {
+      const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+      const t = tabs.find(x => /ulasan|review/i.test((x.textContent || "") + " " + (x.getAttribute("aria-label") || "")));
+      if (t) { t.click(); return true; }
+      return false;
+    })()`;
+
+    const clicked = await cdp.evaluate(clickUlasanScript).catch(() => false);
+    if (!clicked) {
+      await cdp.send("Page.navigate", { url: "about:blank" }).catch(() => {});
+      return { featureId, reviews: [], isLimitedView: false, pages: 0 };
+    }
+
+    // Wait up to 6s for first qv9Egd page; retry click once at 3s if needed
+    let retriedClick = false;
+    for (let w = 0; w < 12; w++) {
+      await delay(500);
+      if (pages > 0) break;
+      if (w === 5 && !retriedClick) {
+        retriedClick = true;
+        await cdp.evaluate(clickUlasanScript).catch(() => false);
+      }
+    }
+
+    await cdp.flushInFlight();
+
+    if (pages === 0) {
+      await cdp.send("Page.navigate", { url: "about:blank" }).catch(() => {});
+      return { featureId, reviews: [], isLimitedView: false, pages: 0 };
+    }
+
+    if (typeof onPage === "function") {
+      onPage({
+        page: pages,
+        totalForPlace: Math.min(collected.length, maxReviews),
+        hasMore: lastHasNext !== false,
       });
+    }
 
-      if (!reviewTabClicked) {
-        logger.warn(`    ↳ Could not find Reviews tab for "${placeName}"`);
+    if (isLimitedView) {
+      await cdp.send("Page.navigate", { url: "about:blank" }).catch(() => {});
+      return {
+        featureId,
+        reviews: collected.slice(0, maxReviews),
+        isLimitedView: true,
+        pages,
+      };
+    }
+
+    let prevPages = pages;
+    let staleCount = 0;
+
+    while (
+      collected.length < maxReviews &&
+      lastHasNext !== false &&
+      staleCount < 12 &&
+      pages < maxPages
+    ) {
+      await cdp
+        .evaluate(`(() => {
+          const scrollers = Array.from(document.querySelectorAll(".m6QErb"))
+            .filter(el => el.scrollHeight > el.clientHeight + 20);
+          scrollers.forEach(c => { c.scrollTop = c.scrollHeight; });
+          return document.querySelectorAll(".jftiEf").length;
+        })()`)
+        .catch(() => 0);
+
+      await delay(delayMs + Math.floor(Math.random() * 200));
+      await cdp.flushInFlight();
+
+      if (pages > prevPages) {
+        staleCount = 0;
+        prevPages = pages;
+        if (typeof onPage === "function") {
+          onPage({
+            page: pages,
+            totalForPlace: Math.min(collected.length, maxReviews),
+            hasMore: lastHasNext !== false,
+          });
+        }
+      } else {
+        staleCount += 1;
+      }
+    }
+
+    await delay(300);
+    await cdp.flushInFlight();
+  } finally {
+    cdp.onQvPage = null;
+    await cdp.send("Page.navigate", { url: "about:blank" }).catch(() => {});
+  }
+
+  return {
+    featureId,
+    reviews: collected.slice(0, maxReviews),
+    isLimitedView,
+    pages,
+  };
+}
+
+function saveCheckpoint(checkpointPath, data) {
+  if (!checkpointPath) return;
+  const dir = path.dirname(checkpointPath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${checkpointPath}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data), "utf8");
+  fs.renameSync(tmp, checkpointPath);
+}
+
+function deduplicateReviews(reviews) {
+  const seen = new Set();
+  return reviews.filter((r) => {
+    const key = `${r.featureId || r.placeName}::${r.reviewId || `${r.reviewerName}|${r.createdAt}|${r.rating}`}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/**
+ * Scrape all reviews for an array of places using ultra-lite native CDP.
+ *
+ * @param {Array<Object>} places
+ * @param {Object} [options]
+ * @returns {Promise<Array<Object>>}
+ */
+async function scrapeReviews(places, options = {}) {
+  const {
+    logger = console,
+    profileDir = path.join(process.cwd(), ".auth-profile"),
+    maxReviews = Infinity,
+    maxPages = 500,
+    delayMs = 850,
+    placeDelayMs = 600,
+    checkpointPath = null,
+    resume = true,
+    allowLimited = false,
+    noLogin = false,
+    recycleEvery = 12,
+  } = options;
+
+  let completedFeatureIds = new Set();
+  let allReviews = [];
+
+  if (resume && checkpointPath && fs.existsSync(checkpointPath)) {
+    try {
+      const cp = JSON.parse(fs.readFileSync(checkpointPath, "utf8"));
+      if (Array.isArray(cp.completedFeatureIds)) {
+        completedFeatureIds = new Set(cp.completedFeatureIds);
+      }
+      if (Array.isArray(cp.reviews)) {
+        allReviews = cp.reviews;
+      }
+      logger.info(
+        `Resuming from checkpoint: ${completedFeatureIds.size} places done, ${allReviews.length} reviews loaded.`
+      );
+    } catch {
+      logger.warn("Checkpoint file unreadable; starting fresh.");
+    }
+  }
+
+  let cdp = new CdpBrowser(profileDir);
+  let activeCdp = cdp;
+
+  const onSigint = async () => {
+    if (activeCdp) await activeCdp.close().catch(() => {});
+    process.exit(130);
+  };
+  process.once("SIGINT", onSigint);
+
+  let retriedLogin = false;
+  let processedSinceRecycle = 0;
+
+  try {
+    await cdp.launch();
+
+    for (let i = 0; i < places.length; i++) {
+      const place = places[i];
+      const placeName = place?.name || `Place #${i + 1}`;
+      const featureId = await extractFeatureId(place);
+
+      if (!featureId && !(place?.href || place?.placeUrl)) {
+        logger.warn(`  [${i + 1}/${places.length}] Skipping "${placeName}" — no URL`);
         continue;
       }
 
-      await new Promise((r) => setTimeout(r, 1500));
-
-      // ── Sort by Newest ───────────────────────────────────────────────────
-      await page.evaluate(() => {
-        // Find the sort dropdown button
-        const sortBtns = [...document.querySelectorAll("button[aria-label], [data-value]")];
-        const sortBtn = sortBtns.find(
-          (b) =>
-            b.getAttribute("aria-label")?.toLowerCase().includes("sort") ||
-            b.getAttribute("data-value") === "newestFirst"
+      if (featureId && completedFeatureIds.has(featureId)) {
+        logger.dim(
+          `  [${i + 1}/${places.length}] "${placeName}" — already in checkpoint, skipping`
         );
-        if (sortBtn) sortBtn.click();
-      });
+        continue;
+      }
 
-      await new Promise((r) => setTimeout(r, 800));
+      logger.info(`  [${i + 1}/${places.length}] "${placeName}"`);
 
-      // Click "Newest" option in the dropdown
-      await page.evaluate(() => {
-        const options = [...document.querySelectorAll("[role='menuitemradio'], [role='option'], li[data-index]")];
-        const newest = options.find(
-          (o) =>
-            o.textContent?.toLowerCase().includes("newest") ||
-            o.textContent?.toLowerCase().includes("terbaru")
+      try {
+        const res = await scrapePlaceReviewsCdp(
+          cdp,
+          { ...place, featureId },
+          {
+            maxReviews,
+            maxPages,
+            delayMs,
+            onPage: ({ page, totalForPlace, hasMore }) => {
+              if (page === 1 || page % 5 === 0 || !hasMore) {
+                logger.dim(`    ↳ page ${page}: ${totalForPlace} reviews`);
+              }
+            },
+          }
         );
-        if (newest) newest.click();
-      });
 
-      await new Promise((r) => setTimeout(r, 1200));
+        if (res.isLimitedView && !allowLimited) {
+          if (!noLogin && !retriedLogin) {
+            retriedLogin = true;
+            logger.warn(
+              "Google Maps returned Limited View (5-review cap). Opening sign-in window..."
+            );
+            await cdp.close();
+            await interactiveGoogleLogin({
+              cwd: process.cwd(),
+              profileDir,
+              logger,
+            });
+            cdp = new CdpBrowser(profileDir);
+            activeCdp = cdp;
+            await cdp.launch();
+            i -= 1;
+            continue;
+          }
 
-      // ── Auto-scroll reviews panel ────────────────────────────────────────
-      // The reviews panel selector: a scrollable div inside the detail pane
-      const REVIEW_PANEL = 'div[jsaction*="pane.review"], [role="main"] .m6QErb[aria-label], [data-tab-index="1"] .m6QErb';
-      const REVIEW_ITEM  = '[data-review-id], .jftiEf';
+          if (checkpointPath) {
+            saveCheckpoint(checkpointPath, {
+              updatedAt: new Date().toISOString(),
+              completedFeatureIds: Array.from(completedFeatureIds),
+              reviews: allReviews,
+            });
+          }
+          logger.warn(
+            `Google Maps returned Limited View at "${placeName}". Progress saved (${completedFeatureIds.size} places, ${allReviews.length} reviews).`
+          );
+          break;
+        }
 
-      await scrollUntilDone(page, REVIEW_PANEL, REVIEW_ITEM, 90_000);
+        allReviews.push(...res.reviews);
+        if (featureId) completedFeatureIds.add(featureId);
+        processedSinceRecycle += 1;
 
-      // ── Expand all truncated texts ───────────────────────────────────────
-      await expandReviewTexts(page);
+        logger.info(
+          `    ↳ ${res.reviews.length} reviews extracted (${res.pages} page${res.pages === 1 ? "" : "s"}${res.isLimitedView ? ", limited view" : ""})`
+        );
 
-      // ── Extract ──────────────────────────────────────────────────────────
-      const reviews = await extractReviews(page, placeName, placeUrl);
+        if (checkpointPath) {
+          saveCheckpoint(checkpointPath, {
+            updatedAt: new Date().toISOString(),
+            completedFeatureIds: Array.from(completedFeatureIds),
+            reviews: allReviews,
+          });
+        }
 
-      // Deduplicate by reviewId within this place
-      const seen = new Set();
-      const unique = reviews.filter((r) => {
-        const key = r.reviewId || `${r.reviewerName}|${r.relativeDate}`;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
+        // Recycle Chrome periodically or after a large place to keep RAM low
+        if (
+          i < places.length - 1 &&
+          (processedSinceRecycle >= recycleEvery || res.reviews.length >= 500)
+        ) {
+          processedSinceRecycle = 0;
+          await cdp.close();
+          cdp = new CdpBrowser(profileDir);
+          activeCdp = cdp;
+          await cdp.launch();
+        }
+      } catch (err) {
+        logger.warn(`  ⚠ Failed for "${placeName}": ${err.message}`);
+        // Relaunch CDP browser if it crashed or disconnected
+        if (!cdp.ws || cdp.ws.readyState !== WebSocket.OPEN) {
+          await cdp.close().catch(() => {});
+          cdp = new CdpBrowser(profileDir);
+          activeCdp = cdp;
+          await cdp.launch();
+        }
+      }
 
-      logger.info(`    ↳ ${unique.length} reviews collected`);
-      allReviews.push(...unique);
-    } catch (err) {
-      logger.warn(
-        `  ⚠  Failed scraping reviews for "${placeName}": ${err.message}`
-      );
+      if (i < places.length - 1) {
+        await delay(placeDelayMs + Math.floor(Math.random() * 250));
+      }
     }
+  } finally {
+    process.removeListener("SIGINT", onSigint);
+    await cdp.close().catch(() => {});
   }
 
-  await browser.close();
-  return allReviews;
+  return deduplicateReviews(allReviews);
 }
 
-module.exports = { scrapeReviews };
+module.exports = {
+  extractFeatureId,
+  fetchSessionContext,
+  parseQv9EgdResponse,
+  fetchReviewPage,
+  scrapeReviews,
+};
